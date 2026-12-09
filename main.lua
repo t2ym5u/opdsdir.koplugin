@@ -50,25 +50,32 @@ end
 function OpdsDirPlugin:init()
     if patched then return end
 
-    local ok, OPDSBrowser = pcall(require, "plugins/opds.koplugin/opdsbrowser")
-    if not ok then
-        OPDSBrowser = package.loaded["plugins/opds.koplugin/opdsbrowser"]
-            or package.loaded["opdsbrowser"]
-        if not OPDSBrowser then
-            logger.warn("opdsdir: opdsbrowser not found, skipping patch")
-            return -- leave `patched` false so a later instance can retry
-        end
+    -- KOReader's OPDS plugin requires it as "opdsbrowser" (its own dir is on
+    -- package.path), so that is the slot it lives in.
+    local OPDSBrowser = package.loaded["opdsbrowser"]
+    if not OPDSBrowser then
+        logger.warn("opdsdir: opdsbrowser not found, skipping patch")
+        return -- leave `patched` false so a later instance can retry
     end
+
+    -- KOReader newer than v2026.07.2 ("OPDS update", 2026-10-31) has its own
+    -- per-catalog download folder (same `download_dir` field as ours) and a
+    -- per-catalog sync folder, and passes the catalog itself to
+    -- checkSyncDownload. There, only the encryption part is ours to add; the
+    -- folder patches below would fight the native ones.
+    local native_dirs = OPDSBrowser.setCatalogDownloadDir ~= nil
 
     -- 1. Prioritise the per-catalog download_dir over the global setting.
     --    This deliberately wins over the sync folder too: a catalog with a
     --    folder of its own should sync into it. Catalogs without one keep
     --    falling through to sync_dir, because patch 5 clears the field.
-    local orig_getDir = OPDSBrowser.getCurrentDownloadDir
-    OPDSBrowser.getCurrentDownloadDir = function(self)
-        local dir = self.root_catalog_download_dir
-        if dir and dir ~= "" then return dir end
-        return orig_getDir(self)
+    if not native_dirs then
+        local orig_getDir = OPDSBrowser.getCurrentDownloadDir
+        OPDSBrowser.getCurrentDownloadDir = function(self)
+            local dir = self.root_catalog_download_dir
+            if dir and dir ~= "" then return dir end
+            return orig_getDir(self)
+        end
     end
 
     -- 2. Capture the per-catalog settings when the user taps a root catalog
@@ -79,26 +86,31 @@ function OpdsDirPlugin:init()
             and not (item.acquisitions and item.acquisitions[1])
         then
             local server = self.servers[item.idx - 1]
-            self.root_catalog_download_dir  = server and server.download_dir  or nil
-            self.root_catalog_encrypt_key   = server and server.encrypt_key   or nil
+            if not native_dirs then
+                self.root_catalog_download_dir = server and server.download_dir or nil
+            end
+            self.root_catalog_encrypt_key = server and server.encrypt_key or nil
         end
         return orig_onMenuSelect(self, item)
     end
 
     -- 3. Decrypt an encrypted OPDS catalog (catalog.xml.enc) before parsing.
     --    The query string is stripped first: `catalog.xml.enc?v=2` is still
-    --    an encrypted catalog.
+    --    an encrypted catalog. Newer KOReader passes extra (conditional)
+    --    headers and reads back `body, headers, code` to cache catalogs: every
+    --    argument goes through and every value comes back. A HEAD request
+    --    returns the headers table and a 304 no body: nothing to decrypt.
     local orig_fetchFeed = OPDSBrowser.fetchFeed
-    OPDSBrowser.fetchFeed = function(self, item_url, headers_only)
-        local data = orig_fetchFeed(self, item_url, headers_only)
+    OPDSBrowser.fetchFeed = function(self, item_url, headers_only, ...)
+        local data, headers, code = orig_fetchFeed(self, item_url, headers_only, ...)
         local key = self.root_catalog_encrypt_key
-        if data and key and key ~= ""
+        if not headers_only and type(data) == "string" and key and key ~= ""
             and item_url:gsub("[?#].*$", ""):match("%.enc$")
         then
             local plain = Decrypt().data(data, key)
             if plain then
                 logger.info("opdsdir: catalog decrypted")
-                return plain
+                return plain, headers, code
             end
             -- Returning the ciphertext would get parsed as XML and surface as
             -- an empty catalog, which says nothing about what went wrong.
@@ -107,7 +119,7 @@ function OpdsDirPlugin:init()
                 or  _("This catalog is encrypted, but this device cannot decrypt it."))
             return nil
         end
-        return data
+        return data, headers, code
     end
 
     -- 4. Decrypt a downloaded file if its catalog has an encryption key.
@@ -142,8 +154,10 @@ function OpdsDirPlugin:init()
     --    decrypts it with that one's key.
     local orig_fillPendingSyncs = OPDSBrowser.fillPendingSyncs
     OPDSBrowser.fillPendingSyncs = function(self, server)
-        self.root_catalog_download_dir = server and server.download_dir or nil
-        self.root_catalog_encrypt_key  = server and server.encrypt_key  or nil
+        if not native_dirs then
+            self.root_catalog_download_dir = server and server.download_dir or nil
+        end
+        self.root_catalog_encrypt_key = server and server.encrypt_key or nil
 
         local pending = self.pending_syncs or {}
         local first_new = #pending + 1
@@ -188,21 +202,103 @@ function OpdsDirPlugin:init()
         return ret
     end
 
-    -- 7. Long-press context menu: Download directory + Encryption key buttons.
-    --    NOTE: replaces onMenuHold -- sync manually if KOReader adds buttons there.
+    -- 7. Long-press context menu: Encryption key button, plus (older KOReader
+    --    only) Download directory.
+    local function keyLabel(server)
+        local has_key = server and server.encrypt_key and server.encrypt_key ~= ""
+        return has_key and ("\u{f084} " .. string.rep("•", 8)) or _("Set encryption key")
+    end
+
+    local function pickKey(self, server)
+        local key_dialog
+        key_dialog = InputDialog:new{
+            title       = _("Encryption key"),
+            description = _("Passphrase used to decrypt downloaded EPUBs."),
+            input       = (server and server.encrypt_key) or "",
+            text_type   = "password",
+            buttons     = {{
+                {
+                    text = _("Cancel"),
+                    id   = "close",
+                    callback = function() UIManager:close(key_dialog) end,
+                },
+                {
+                    text = _("Clear key"),
+                    callback = function()
+                        if server then
+                            server.encrypt_key = nil
+                            self._manager.updated = true
+                        end
+                        UIManager:close(key_dialog)
+                    end,
+                },
+                {
+                    text             = _("Save"),
+                    is_enter_default = true,
+                    callback         = function()
+                        local k = key_dialog:getInputText()
+                        if server then
+                            server.encrypt_key = k ~= "" and k or nil
+                            self._manager.updated = true
+                        end
+                        UIManager:close(key_dialog)
+                    end,
+                },
+            }},
+        }
+        UIManager:show(key_dialog)
+        key_dialog:onShowKeyboard()
+    end
+
+    if native_dirs then
+        -- KOReader's own dialog (sync folder, sync, download folder, remove,
+        -- settings) stays as it is, so buttons it gains later still show up:
+        -- while it is being built, one row with the key button is slipped in
+        -- above its last row.
+        local orig_onMenuHold = OPDSBrowser.onMenuHold
+        OPDSBrowser.onMenuHold = function(self, item)
+            if #self.paths > 0 or item.idx == 1 then
+                return orig_onMenuHold(self, item)
+            end
+            local server = self.servers[item.idx - 1]
+            local had_own_new = rawget(ButtonDialog, "new")
+            local orig_new = ButtonDialog.new
+            local function restore() ButtonDialog.new = had_own_new end
+            ButtonDialog.new = function(cls, o)
+                restore()
+                local dialog
+                if o and type(o.buttons) == "table" then
+                    table.insert(o.buttons, math.max(1, #o.buttons), {{
+                        text = keyLabel(server),
+                        callback = function()
+                            UIManager:close(dialog)
+                            pickKey(self, server)
+                        end,
+                    }})
+                end
+                dialog = orig_new(cls, o)
+                return dialog
+            end
+            local ok, ret = pcall(orig_onMenuHold, self, item)
+            restore()
+            if not ok then error(ret, 0) end
+            return ret
+        end
+        patched = true
+        logger.info("opdsdir: patch applied (encryption; KOReader handles folders)")
+        return
+    end
+
     OPDSBrowser.onMenuHold = function(self, item)
         if #self.paths > 0 or item.idx == 1 then return true end
 
         local server      = self.servers[item.idx - 1]
         local current_dir = server and server.download_dir or nil
-        local has_key     = server and server.encrypt_key and server.encrypt_key ~= ""
 
         local dir_label = current_dir
             and ("\u{f07b} " .. current_dir)
             or  _("Set download directory")
-        local key_label = has_key
-            and ("\u{f084} " .. string.rep("•", 8))
-            or  _("Set encryption key")
+        local key_label = keyLabel(server)
 
         local function pick_dir()
             require("ui/downloadmgr"):new{
@@ -224,47 +320,6 @@ function OpdsDirPlugin:init()
                     timeout = 2,
                 })
             end
-        end
-
-        local function pick_key()
-            local key_dialog
-            key_dialog = InputDialog:new{
-                title       = _("Encryption key"),
-                description = _("Passphrase used to decrypt downloaded EPUBs."),
-                input       = (server and server.encrypt_key) or "",
-                text_type   = "password",
-                buttons     = {{
-                    {
-                        text = _("Cancel"),
-                        id   = "close",
-                        callback = function() UIManager:close(key_dialog) end,
-                    },
-                    {
-                        text = _("Clear key"),
-                        callback = function()
-                            if server then
-                                server.encrypt_key = nil
-                                self._manager.updated = true
-                            end
-                            UIManager:close(key_dialog)
-                        end,
-                    },
-                    {
-                        text             = _("Save"),
-                        is_enter_default = true,
-                        callback         = function()
-                            local k = key_dialog:getInputText()
-                            if server then
-                                server.encrypt_key = k ~= "" and k or nil
-                                self._manager.updated = true
-                            end
-                            UIManager:close(key_dialog)
-                        end,
-                    },
-                }},
-            }
-            UIManager:show(key_dialog)
-            key_dialog:onShowKeyboard()
         end
 
         local dialog
@@ -311,7 +366,7 @@ function OpdsDirPlugin:init()
                         text = key_label,
                         callback = function()
                             UIManager:close(dialog)
-                            pick_key()
+                            pickKey(self, server)
                         end,
                     },
                 },

@@ -109,6 +109,31 @@ describe("decrypt", function()
         os.execute("rm -rf '" .. dir .. "'")
     end)
 
+    it("keeps the original when the decrypted copy cannot be moved into place", function()
+        -- The original used to be deleted before that rename: both were lost.
+        local dir = os.tmpname() .. ".d"
+        assert(succeeded(os.execute("mkdir -p '" .. dir .. "'")))
+        local enc = encrypt("payload", KEY)
+        local target = dir .. "/book.epub"
+        assert(succeeded(os.execute(string.format("mv '%s' '%s'", enc, target))))
+        local before = read(target)
+
+        local real_rename = os.rename
+        os.rename = function(from, to)
+            if to == target and from:match("decrypt%.tmp$") then return nil, "refused" end
+            return real_rename(from, to)
+        end
+        local ok, status = Decrypt.file(target, KEY)
+        os.rename = real_rename
+
+        assert.is_false(ok)
+        assert.are.equal("failed", status)
+        assert.are.equal(before, read(target))
+        local listing = io.popen("ls -A '" .. dir .. "'"):read("*all")
+        assert.are.equal("book.epub\n", listing)
+        os.execute("rm -rf '" .. dir .. "'")
+    end)
+
     it("survives a filename full of shell metacharacters", function()
         local dir = os.tmpname() .. ".d"
         assert(succeeded(os.execute("mkdir -p '" .. dir .. "'")))

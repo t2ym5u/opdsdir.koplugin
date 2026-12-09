@@ -288,10 +288,17 @@ function Decrypt.file(path, key)
     end
 
     if ok then
-        os.remove(path)
-        if os.rename(tmp, path) then
-            logger.info("opdsdir: decrypted", path, "via", backend)
-            return true, "decrypted"
+        -- The original is moved aside, not deleted, until the decrypted copy
+        -- is in place: a failed rename used to lose both.
+        local aside = tmp .. ".orig"
+        os.remove(aside)
+        if os.rename(path, aside) then
+            if os.rename(tmp, path) then
+                os.remove(aside)
+                logger.info("opdsdir: decrypted", path, "via", backend)
+                return true, "decrypted"
+            end
+            os.rename(aside, path)
         end
         logger.warn("opdsdir: could not replace", path)
     end

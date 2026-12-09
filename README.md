@@ -28,7 +28,13 @@ KOReader's built-in OPDS browser uses a single global download folder for all ca
 
 ### Set a download folder
 
-Long-press a catalog in the OPDS browser → **Set download directory** → choose a folder.
+KOReader newer than v2026.07.2 has per-catalog download and sync folders of
+its own (long-press → **Set download folder** / **Set sync folder**): there,
+opdsdir leaves folders to KOReader and only adds the encryption key. A folder
+set with an older version of opdsdir is kept: both use the same setting.
+
+On KOReader v2026.07.2 and older: long-press a catalog in the OPDS browser →
+**Set download directory** → choose a folder.
 
 Downloads from that catalog will be saved there instead of the global default.
 Long-press that same button to clear the folder and fall back to KOReader's
@@ -53,7 +59,10 @@ Once set:
 
 ## How it works
 
-opdsdir monkey-patches six functions of `OPDSBrowser`, once per session:
+opdsdir monkey-patches these functions of `OPDSBrowser`, once per session
+(on KOReader newer than v2026.07.2, which handles folders itself, only the
+encryption part: `getCurrentDownloadDir` is left alone, and `onMenuHold` is
+wrapped to add the key button to KOReader's own dialog):
 
 | Function patched | What changes |
 |---|---|
@@ -63,7 +72,7 @@ opdsdir monkey-patches six functions of `OPDSBrowser`, once per session:
 | `downloadFile` | Decrypts downloaded files before handing them to KOReader |
 | `fillPendingSyncs` | Applies the right folder and key to each synced catalog |
 | `editCatalogFromInput` | Carries folder and key across an edit of the catalog |
-| `onMenuHold` | Adds two new buttons to the long-press context menu |
+| `onMenuHold` | Adds the key button (and, on older KOReader, the folder button) to the long-press menu |
 
 Decryption itself lives in `decrypt.lua`. It uses libcrypto directly through
 LuaJIT's FFI — KOReader already bundles it and exposes it in
@@ -77,7 +86,7 @@ silently.
 ## Known limitations
 
 - **Kobo only** — other devices are untested
-- **`onMenuHold` is replaced**, not wrapped — if KOReader adds buttons to that function in a future update, they will not appear until this plugin is updated
+- On KOReader v2026.07.2 and older, **`onMenuHold` is replaced**, not wrapped; newer versions keep KOReader's own long-press dialog and get one extra button
 - The encryption key is stored in plaintext on the device (in `opds.lua`)
 - On the `openssl` fallback only, the key is also written to a temporary file for the duration of each decryption; the libcrypto path keeps it in memory
 - Git history of the server repo may contain unencrypted files from before encryption was enabled
@@ -89,6 +98,7 @@ silently.
 | KOReader version | Status |
 |---|---|
 | 2024.x / 2025.x (Kobo) | ✅ Tested |
+| v2026.07.2 and nightlies up to 2026-12-05 | ✅ Checked on the emulator (long-press Sync, catalog cache) |
 | Other versions | ❓ Unknown |
 
 ---

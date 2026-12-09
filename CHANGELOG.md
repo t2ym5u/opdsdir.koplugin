@@ -2,6 +2,24 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- Sync and Force sync from a catalog's long-press menu crashed KOReader on
+  versions newer than v2026.07.2 (KOReader's "OPDS update" changed what
+  that function expects). Both KOReader versions now work.
+- OPDS catalogs are cached again on those versions: opdsdir dropped the
+  conditional headers and the response code KOReader uses for its cache,
+  so every catalog was downloaded in full each time.
+- A decrypted book that could not be moved into place deleted the original
+  too; the original is now kept until the decrypted copy is in place.
+
+### Changed
+- On KOReader newer than v2026.07.2, which has its own per-catalog download
+  and sync folders, opdsdir leaves folders to KOReader and adds only the
+  encryption-key button to KOReader's own long-press menu, so its new
+  buttons (Set sync folder, Set download folder) show up.
+
 ## [1.2.4] - 2026-11-26
 
 ### Changed
