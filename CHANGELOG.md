@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [1.3.0] - 2026-12-09
 
 ### Fixed
 - Sync and Force sync from a catalog's long-press menu crashed KOReader on
